@@ -5,7 +5,36 @@ use headless_chrome::{Browser, LaunchOptions, Tab};
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::time::Duration;
-use tracing::info;
+use tracing::{info, warn};
+
+const SCREENSHOT_BUTTON_SELECTOR: &str = "#header-toolbar-screenshot";
+const COPY_LINK_XPATH: &str = "//span[text()='Copy link']";
+
+/// Reports whether the screenshot button is the topmost element at its own
+/// centre: "clear", "blocked" (something such as a modal backdrop covers it)
+/// or "missing" (toolbar not rendered yet).
+const OVERLAY_CHECK_JS: &str = r#"
+    (() => {
+        const el = document.querySelector('#header-toolbar-screenshot');
+        if (!el) return 'missing';
+        const r = el.getBoundingClientRect();
+        const top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+        return top && (top === el || el.contains(top)) ? 'clear' : 'blocked';
+    })()
+"#;
+
+/// Answers TradingView's cookie consent banner (non-essential cookies are
+/// declined). The choice is stored in the profile, so it appears only once.
+const COOKIE_BANNER_JS: &str = r#"
+    (() => {
+        const buttons = [...document.querySelectorAll('#overlap-manager-root button')];
+        const btn = buttons.find(b => /^don.t allow$/i.test(b.textContent.trim()))
+            || buttons.find(b => /^accept all$/i.test(b.textContent.trim()));
+        if (!btn) return false;
+        btn.click();
+        return true;
+    })()
+"#;
 
 /// A scraper for capturing TradingView chart screenshots using headless Chrome.
 pub struct TradingViewScraper {
@@ -224,8 +253,34 @@ impl TradingViewScraper {
         Ok(())
     }
 
+    /// Dismisses overlays that TradingView puts over the chart, such as the
+    /// cookie consent banner and promotional modals (e.g. "Cyber Monday" sale
+    /// dialogs). Their backdrop swallows clicks, so the screenshot menu never
+    /// opens and the request times out while waiting for "Copy link".
+    pub fn dismiss_overlays(&self) {
+        for attempt in 1..=5 {
+            let state = self
+                .tab
+                .evaluate(OVERLAY_CHECK_JS, false)
+                .ok()
+                .and_then(|obj| obj.value)
+                .and_then(|val| val.as_str().map(str::to_string));
+            if state.as_deref() != Some("blocked") {
+                return;
+            }
+
+            info!(attempt, "Chart is covered by an overlay; dismissing it...");
+            let _ = self.tab.evaluate(COOKIE_BANNER_JS, false);
+            let _ = self.tab.press_key("Escape");
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        warn!("An overlay still covers the screenshot button after dismissal attempts");
+    }
+
     /// Focuses the page by clicking the main canvas element.
     pub fn focus_page(&self) -> Result<()> {
+        self.dismiss_overlays();
+
         info!("Finding main canvas element...");
         let canvas = self
             .tab
@@ -251,8 +306,11 @@ impl TradingViewScraper {
         info!("Finding screenshot button...");
         let screenshot_btn = self
             .tab
-            .wait_for_element("#header-toolbar-screenshot")
+            .wait_for_element(SCREENSHOT_BUTTON_SELECTOR)
             .map_err(|e| anyhow!("Failed to find screenshot button: {}", e))?;
+
+        // Promotional modals can appear a moment after the chart renders.
+        self.dismiss_overlays();
 
         info!("Clicking screenshot button...");
         screenshot_btn
@@ -270,10 +328,24 @@ impl TradingViewScraper {
         let _ = self.tab.evaluate("navigator.clipboard.writeText('')", true);
 
         info!("Finding 'Copy link' element using XPath...");
-        let copy_link_el = self
+        let copy_link_el = match self
             .tab
-            .wait_for_xpath("//span[text()='Copy link']")
-            .map_err(|e| anyhow!("Failed to find 'Copy link' element: {}", e))?;
+            .wait_for_xpath_with_custom_timeout(COPY_LINK_XPATH, Duration::from_secs(4))
+        {
+            Ok(el) => el,
+            Err(_) => {
+                // An overlay that showed up after our check swallowed the
+                // click and the menu never opened: clear it and click again.
+                warn!("'Copy link' did not appear; dismissing overlays and reopening the menu...");
+                self.dismiss_overlays();
+                screenshot_btn
+                    .click()
+                    .map_err(|e| anyhow!("Failed to click screenshot button: {}", e))?;
+                self.tab
+                    .wait_for_xpath(COPY_LINK_XPATH)
+                    .map_err(|e| anyhow!("Failed to find 'Copy link' element: {}", e))?
+            }
+        };
 
         info!("Clicking 'Copy link' element natively...");
         copy_link_el
